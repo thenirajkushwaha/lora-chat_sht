@@ -1,36 +1,27 @@
 /*
- * ISDC-2027 ESP32 + SX1278 LoRa Hardware Tester, Blinker & Transceiver
- * =====================================================================
- * Operates standalone (1 ESP32 + LoRa connected) OR in pairs (2 ESP32s).
- * Zero third-party Arduino libraries required (uses built-in <SPI.h>).
+ * ISDC-2027 ESP32 + SX1278 LoRa Chat Messenger & Hardware Verifier
+ * =================================================================
+ * Literal wireless LoRa Messenger + 4-stage SX1278 hardware test + 5x 2s Blue Blink.
+ * Works standalone (1 ESP32 per PC) OR dual-board on the same PC.
+ * Zero external Arduino libraries required (uses built-in <SPI.h>).
  *
- * Exact Pin Configuration (Spotter TX & Onboard Drone RX ESP32):
+ * Exact Pin Configuration:
  *   SX1278 Power : VCC -> 3.3V (NEVER 5V!), GND -> GND
- *   SX1278 SPI   : SCK  -> GPIO 18
- *                  MISO -> GPIO 19
- *                  MOSI -> GPIO 23
- *                  NSS  -> GPIO 5  (CS)
- *   SX1278 Ctrl  : RST  -> GPIO 14
- *                  DIO0 -> GPIO 26
- *   Onboard LED  : Blue LED -> GPIO 2 (5 blinks @ 2.0s period = 1000ms ON / 1000ms OFF)
- *   Spotter Sw   : Toggle Terminal 1 -> GPIO 27, Terminal 2 -> GND (0=Safe, 1=Trigger)
- *   Drone Pixhawk: UART2 TX2 -> GPIO 17 (to Pixhawk RX), RX2 -> GPIO 16 (from Pixhawk TX)
- *   HW Kill Pin  : GPIO 25
+ *   SX1278 SPI   : SCK=GPIO18, MISO=GPIO19, MOSI=GPIO23, NSS/CS=GPIO5
+ *   SX1278 Ctrl  : RESET=GPIO14, DIO0=GPIO26
+ *   Blue LED     : GPIO2  (5 blinks @ 2.0s period = 1000ms ON / 1000ms OFF)
+ *   Safety Sw    : GPIO27 <-> GND
+ *   Pixhawk UART : TX2=GPIO17, RX2=GPIO16, HW_KILL=GPIO25
  *
- * Serial Monitor Commands (115200 baud, zero busy-loop spam):
- *   C / CHECK       -> Run 4-stage SPI + ID + R/W + RX power-stability LoRa check
- *   B / BLINK       -> Blink onboard Blue LED (GPIO 2) 5 times @ 2.0s period
- *   D / DIAG        -> Print SX1278 registers + pinout states
- *   P / PING        -> Send 433.92 MHz LoRa test packet and wait for PONG / ACK
- *   M <msg> / ><msg>-> Send free-text LoRa message to peer ESP32 (expects MSG_ACK)
- *   L / LAND        -> Send ISDC27_DRISHTI|<seq>|PING compatibility / LAND link check
- *   PINS            -> Print full hardware pin configuration table
- *   H / HELP        -> Show commands
- *
- * Auto-responder in RX Continuous:
- *   ISDC27_TEST|<seq>|PING     -> ISDC27_TEST|PONG|<seq>|<rssi>
- *   ISDC27_DRISHTI|<seq>|PING  -> ISDC27_DRISHTI|ACK|<seq>
- *   ISDC27_MSG|<seq>|<text>    -> Prints [CHAT RX] + replies ISDC27_MSG_ACK|<seq>
+ * Machine-readable & Human Chat Serial Protocol (115200 baud):
+ *   @MSG <id>|<text> -> Transmit text message to peer over 433.92 MHz LoRa (retries up to 3x for ACK)
+ *   @CHECK / C       -> Run 4-stage SX1278 SPI+RW+RX check, emit @HEALTH|OK/FAIL|..., blink 5x @ 2s
+ *   @BLINK / B       -> Blink onboard Blue LED GPIO 2 five times with 2.0s period
+ *   @PING  / P       -> Fast RF link probe -> @PONG|<rtt>|<rssi>|<snr>
+ *   @DIAG  / D       -> Print SX1278 register & pin snapshot
+ *   @PINS            -> Print exact hardware wiring table
+ *   (Any raw line not starting with '@' is also sent literally as a LoRa chat message,
+ *    except single-letter legacy diagnostics C/B/D/P if typed alone.)
  */
 
 #include <SPI.h>
@@ -44,20 +35,19 @@
 #define LORA_DIO0_PIN    26
 
 #define BLUE_LED_PIN     2
-#define SWITCH_PIN       27   // Spotter toggle: 0/LOW=Safe (GND), 1/HIGH=Trigger
-#define MAV_TX_PIN       17   // Drone ESP32 -> Pixhawk RX
-#define MAV_RX_PIN       16   // Drone ESP32 <- Pixhawk TX
+#define SWITCH_PIN       27
+#define MAV_TX_PIN       17
+#define MAV_RX_PIN       16
 #define HW_KILL_PIN      25
 
 // ---------------- LORA PARAMETERS ------------------
 #define LORA_FREQ_HZ     433920000ULL
 #define LORA_SYNC_WORD   0xA5
-#define TEST_TOKEN       "ISDC27_TEST"
-#define DRISHTI_TOKEN    "ISDC27_DRISHTI"
 #define MSG_TOKEN        "ISDC27_MSG"
 #define MSG_ACK_TOKEN    "ISDC27_MSG_ACK"
+#define PING_TOKEN       "ISDC27_PING"
+#define PONG_TOKEN       "ISDC27_PONG"
 
-// Blue LED pattern: 5 blinks with 2.0s (2000ms) period
 #define BLINK_COUNT      5
 #define BLINK_PERIOD_MS  2000UL
 #define BLINK_HALF_MS    (BLINK_PERIOD_MS / 2UL)
@@ -103,10 +93,10 @@
 static SPISettings loraSpi(2000000, MSBFIRST, SPI_MODE0);
 
 bool loraConnected = false;
-uint32_t txSeq = 0;
-String rxCmdBuf;
+uint32_t localSeq = 0;
+String lastRxMsgId = "";
+String serialLineBuf;
 
-// Non-blocking 5x blue LED blink state (time period = 2000ms)
 bool blinkActive = false;
 uint8_t blinkEdgesDone = 0;
 unsigned long blinkLastEdgeMs = 0;
@@ -165,7 +155,6 @@ void printPinConfig() {
   Serial.print(" DIO0=GPIO"); Serial.print(LORA_DIO0_PIN);
   Serial.print(" | BlueLED=GPIO"); Serial.println(BLUE_LED_PIN);
   Serial.print("Switch: GPIO"); Serial.print(SWITCH_PIN);
-  Serial.print("="); Serial.print(digitalRead(SWITCH_PIN) == LOW ? "0(SAFE/GND)" : "1(OPEN/TRIGGER)");
   Serial.print(" | MAVLink TX2=GPIO"); Serial.print(MAV_TX_PIN);
   Serial.print(" RX2=GPIO"); Serial.print(MAV_RX_PIN);
   Serial.print(" HW_KILL=GPIO"); Serial.println(HW_KILL_PIN);
@@ -203,42 +192,37 @@ bool verifyAndInitLoRa() {
 
   SPI.begin(LORA_SCK_PIN, LORA_MISO_PIN, LORA_MOSI_PIN, LORA_SS_PIN);
 
-  // Stage 1: Silicon ID
   uint8_t verBoot = sxReadReg(REG_VERSION);
   if (verBoot != 0x12) {
-    Serial.print("[FAIL] Stage 1 SPI ID mismatch: REG_VERSION=0x");
+    Serial.print("@HEALTH|FAIL|SPI ID mismatch REG_VERSION=0x");
     Serial.print(verBoot, HEX);
-    Serial.println(" (expected 0x12 -> check 3.3V/GND/SCK18/MISO19/MOSI23/CS5/RST14)");
+    Serial.println(" (check 3.3V/GND/SCK18/MISO19/MOSI23/CS5/RST14)");
     loraConnected = false;
     return false;
   }
 
-  // Stage 2: Enter LoRa Sleep cleanly via FSK Sleep
   sxWriteReg(REG_OP_MODE, MODE_LOW_FREQ | MODE_SLEEP);
   delay(5);
   sxWriteReg(REG_OP_MODE, MODE_LONG_RANGE | MODE_LOW_FREQ | MODE_SLEEP);
   delay(5);
   uint8_t opSleep = sxReadReg(REG_OP_MODE);
   if ((opSleep & MODE_LONG_RANGE) == 0) {
-    Serial.print("[FAIL] Stage 2 Cannot enter LoRa mode, OP_MODE=0x");
+    Serial.print("@HEALTH|FAIL|Cannot enter LoRa mode OP=0x");
     Serial.println(opSleep, HEX);
     loraConnected = false;
     return false;
   }
 
-  // Stage 3: Bidirectional SPI Write/Readback check
   sxWriteReg(REG_SYNC_WORD, 0x34);
   uint8_t swProbe = sxReadReg(REG_SYNC_WORD);
   sxWriteReg(REG_SYNC_WORD, LORA_SYNC_WORD);
   uint8_t swFinal = sxReadReg(REG_SYNC_WORD);
   if (swProbe != 0x34 || swFinal != LORA_SYNC_WORD) {
-    Serial.print("[FAIL] Stage 3 SPI R/W failed (wrote 0x34/0xA5, read 0x");
-    Serial.print(swProbe, HEX); Serial.print("/0x"); Serial.print(swFinal, HEX); Serial.println(")");
+    Serial.println("@HEALTH|FAIL|SPI R/W verification mismatch");
     loraConnected = false;
     return false;
   }
 
-  // Configure 433.92 MHz SF8 BW 125 kHz CR 4/5 Sync 0xA5 PA_BOOST +10 dBm
   uint64_t frf = (LORA_FREQ_HZ << 19) / 32000000ULL;
   sxWriteReg(REG_FRF_MSB, (uint8_t)((frf >> 16) & 0xFF));
   sxWriteReg(REG_FRF_MID, (uint8_t)((frf >> 8) & 0xFF));
@@ -256,33 +240,27 @@ bool verifyAndInitLoRa() {
   sxWriteReg(REG_DIO_MAPPING_1, 0x00);
   sxWriteReg(REG_IRQ_FLAGS, 0xFF);
 
-  // Stage 4: RX Continuous stability check (catches loose 3.3V wire)
   sxWriteReg(REG_OP_MODE, MODE_LONG_RANGE | MODE_LOW_FREQ | MODE_RX_CONTINUOUS);
   delay(15);
   uint8_t verRx = sxReadReg(REG_VERSION);
   uint8_t opRx  = sxReadReg(REG_OP_MODE);
   if (verRx != 0x12 || (opRx & 0x87) != (MODE_LONG_RANGE | MODE_RX_CONTINUOUS)) {
-    Serial.print("[FAIL] Stage 4 RX power/stability check failed (VER=0x");
-    Serial.print(verRx, HEX);
-    Serial.print(" OP=0x");
-    Serial.print(opRx, HEX);
-    Serial.println(") -> Loose/weak 3.3V or GND wire!");
+    Serial.print("@HEALTH|FAIL|RX brownout/power drop VER=0x");
+    Serial.print(verRx, HEX); Serial.print(" OP=0x"); Serial.print(opRx, HEX);
+    Serial.println(" (loose 3.3V/GND on SX1278)");
     loraConnected = false;
     return false;
   }
 
   loraConnected = true;
-  Serial.println("[PASS] SX1278 LoRa VERIFIED (SPI + R/W + 433.92 MHz RX_CONT stable)!");
+  Serial.println("@HEALTH|OK|SX1278 433.92 MHz LoRa Messenger Ready");
   printDiag();
   startBlueBlink5x();
   return true;
 }
 
 bool sxSendPacket(const String &payload) {
-  if (!loraConnected) {
-    Serial.println("[ERR] LoRa not connected. Run CHECK first.");
-    return false;
-  }
+  if (!loraConnected) return false;
   sxWriteReg(REG_OP_MODE, MODE_LONG_RANGE | MODE_LOW_FREQ | MODE_STDBY);
   sxWriteReg(REG_FIFO_ADDR_PTR, 0x00);
   size_t len = payload.length();
@@ -307,7 +285,7 @@ bool sxSendPacket(const String &payload) {
   sxWriteReg(REG_OP_MODE, MODE_LONG_RANGE | MODE_LOW_FREQ | MODE_RX_CONTINUOUS);
 
   if (!done || sxReadReg(REG_VERSION) != 0x12) {
-    Serial.print("[FAIL] TX failed or 3.3V browned out during TX! OP=0x");
+    Serial.print("@HEALTH|FAIL|TX timeout or 3.3V brownout OP=0x");
     Serial.print(sxReadReg(REG_OP_MODE), HEX);
     Serial.print(" VER=0x");
     Serial.println(sxReadReg(REG_VERSION), HEX);
@@ -338,118 +316,142 @@ bool sxPollPacket(String &outText, int &rssiOut, float &snrOut) {
   return true;
 }
 
-void runRfPing(const char *token) {
-  if (!loraConnected && !verifyAndInitLoRa()) return;
-  txSeq++;
-  String pkt = String(token) + "|" + String(txSeq) + "|PING";
-  String wantPong = String(TEST_TOKEN) + "|PONG|" + String(txSeq);
-  String wantAck  = String(DRISHTI_TOKEN) + "|ACK|" + String(txSeq);
-
-  unsigned long tStart = millis();
-  if (!sxSendPacket(pkt)) return;
-  Serial.print("[TX] "); Serial.println(pkt);
-
-  unsigned long deadline = millis() + 800;
-  while (millis() < deadline) {
-    serviceBlueBlink();
-    String rx;
-    int rssi = 0;
-    float snr = 0.0f;
-    if (sxPollPacket(rx, rssi, snr)) {
-      if (rx.startsWith(wantPong) || rx == wantAck) {
-        unsigned long rtt = millis() - tStart;
-        Serial.print("[RF PASS] Peer replied: ");
-        Serial.print(rx);
-        Serial.print(" | RTT="); Serial.print(rtt); Serial.print("ms");
-        Serial.print(" | RSSI="); Serial.print(rssi); Serial.print("dBm");
-        Serial.print(" | SNR="); Serial.println(snr, 2);
-        startBlueBlink5x();
-        return;
-      }
-    }
-    delay(5);
-  }
-  Serial.println("[RF TIMEOUT] No PONG/ACK received (single-node mode or peer out of range).");
-}
-
-void sendCustomMessage(String body) {
-  body.trim();
-  body.replace("|", "/");
-  if (body.length() == 0) {
-    Serial.println("[ERR] Empty message. Usage: M <text> or >text");
+void processIncomingRadioPacket(const String &rx, int rssi, float snr) {
+  int p1 = rx.indexOf('|');
+  int p2 = rx.indexOf('|', p1 + 1);
+  if (p1 <= 0 || p2 <= p1) {
+    Serial.print("@RX|raw|"); Serial.print(rssi); Serial.print("|");
+    Serial.print(snr, 2); Serial.print("|"); Serial.println(rx);
     return;
   }
-  if (!loraConnected && !verifyAndInitLoRa()) return;
-  if (body.length() > 210) body = body.substring(0, 210);
+  String tok  = rx.substring(0, p1);
+  String id   = rx.substring(p1 + 1, p2);
+  String body = rx.substring(p2 + 1);
 
-  txSeq++;
-  String pkt = String(MSG_TOKEN) + "|" + String(txSeq) + "|" + body;
-  String wantAck = String(MSG_ACK_TOKEN) + "|" + String(txSeq);
+  if (tok == MSG_TOKEN) {
+    delay(10);
+    sxSendPacket(String(MSG_ACK_TOKEN) + "|" + id + "|" + String(rssi));
+    if (id != lastRxMsgId) {
+      lastRxMsgId = id;
+      Serial.print("@RX|"); Serial.print(id); Serial.print("|");
+      Serial.print(rssi); Serial.print("|"); Serial.print(snr, 2);
+      Serial.print("|"); Serial.println(body);
+    }
+  } else if (tok == PING_TOKEN) {
+    delay(10);
+    sxSendPacket(String(PONG_TOKEN) + "|" + id + "|" + String(rssi));
+    Serial.print("[PING RX] id="); Serial.print(id);
+    Serial.print(" RSSI="); Serial.print(rssi);
+    Serial.print("dBm SNR="); Serial.println(snr, 2);
+    startBlueBlink5x();
+  }
+}
+
+void sendChatMessage(const String &msgId, String body) {
+  body.replace("\r", " ");
+  body.replace("\n", " ");
+  if (body.length() == 0) return;
+  if (!loraConnected && !verifyAndInitLoRa()) {
+    Serial.print("@NACK|"); Serial.print(msgId); Serial.println("|LoRa not connected");
+    return;
+  }
+  if (body.length() > 210) body = body.substring(0, 210);
+  String wire = String(MSG_TOKEN) + "|" + msgId + "|" + body;
+  String wantAckPrefix = String(MSG_ACK_TOKEN) + "|" + msgId;
 
   unsigned long tStart = millis();
-  if (!sxSendPacket(pkt)) return;
-  Serial.print("[CHAT TX #"); Serial.print(txSeq); Serial.print("] "); Serial.println(body);
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    if (!sxSendPacket(wire)) {
+      Serial.print("@NACK|"); Serial.print(msgId); Serial.println("|TX failed");
+      return;
+    }
+    unsigned long waitEnd = millis() + 450;
+    while (millis() < waitEnd) {
+      serviceBlueBlink();
+      String rx;
+      int rssi = 0;
+      float snr = 0.0f;
+      if (sxPollPacket(rx, rssi, snr)) {
+        if (rx.startsWith(wantAckPrefix)) {
+          unsigned long rtt = millis() - tStart;
+          Serial.print("@ACK|"); Serial.print(msgId); Serial.print("|");
+          Serial.print(rtt); Serial.print("|");
+          Serial.print(rssi); Serial.print("|");
+          Serial.println(snr, 2);
+          return;
+        } else {
+          processIncomingRadioPacket(rx, rssi, snr);
+        }
+      }
+      delay(4);
+    }
+  }
+  Serial.print("@SENT|"); Serial.print(msgId); Serial.println("|No ACK from peer");
+}
 
-  unsigned long deadline = millis() + 800;
-  while (millis() < deadline) {
+void runPingProbe() {
+  if (!loraConnected && !verifyAndInitLoRa()) return;
+  localSeq++;
+  String id = String(localSeq);
+  String wire = String(PING_TOKEN) + "|" + id + "|PING";
+  String wantPong = String(PONG_TOKEN) + "|" + id + "|";
+  unsigned long tStart = millis();
+  if (!sxSendPacket(wire)) return;
+
+  unsigned long waitEnd = millis() + 800;
+  while (millis() < waitEnd) {
     serviceBlueBlink();
     String rx;
     int rssi = 0;
     float snr = 0.0f;
     if (sxPollPacket(rx, rssi, snr)) {
-      if (rx == wantAck) {
+      if (rx.startsWith(wantPong)) {
         unsigned long rtt = millis() - tStart;
-        Serial.print("[CHAT ACK] Delivered #"); Serial.print(txSeq);
-        Serial.print(" | RTT="); Serial.print(rtt); Serial.print("ms");
-        Serial.print(" | RSSI="); Serial.print(rssi); Serial.print("dBm");
-        Serial.print(" | SNR="); Serial.println(snr, 2);
+        Serial.print("@PONG|"); Serial.print(rtt); Serial.print("|");
+        Serial.print(rssi); Serial.print("|"); Serial.println(snr, 2);
+        startBlueBlink5x();
         return;
+      } else {
+        processIncomingRadioPacket(rx, rssi, snr);
       }
     }
-    delay(5);
+    delay(4);
   }
-  Serial.println("[CHAT SENT] Transmitted over 433.92 MHz LoRa (no peer ACK heard).");
+  Serial.println("@PING_TIMEOUT|No peer PONG heard");
 }
 
-void printHelp() {
-  Serial.println("Commands: C=CHECK | B=BLINK5x(2s) | P=PING | M <text> or ><text>=MSG | L=LAND_PING | D=DIAG | PINS | H=HELP");
-}
-
-void handleCommand(String raw) {
+void handleLine(String raw) {
   raw.trim();
   if (raw.length() == 0) return;
 
-  if (raw.startsWith(">")) {
-    sendCustomMessage(raw.substring(1));
+  if (raw.startsWith("@MSG ")) {
+    String rest = raw.substring(5);
+    int sep = rest.indexOf('|');
+    if (sep > 0) {
+      sendChatMessage(rest.substring(0, sep), rest.substring(sep + 1));
+    } else {
+      localSeq++;
+      sendChatMessage(String(localSeq), rest);
+    }
     return;
   }
+
   String upper = raw;
   upper.toUpperCase();
-
-  if (upper == "C" || upper == "CHECK") {
+  if (upper == "@CHECK" || upper == "C" || upper == "CHECK") {
     verifyAndInitLoRa();
-  } else if (upper == "B" || upper == "BLINK") {
+  } else if (upper == "@BLINK" || upper == "B" || upper == "BLINK") {
     startBlueBlink5x();
-  } else if (upper == "D" || upper == "DIAG") {
+  } else if (upper == "@DIAG" || upper == "D" || upper == "DIAG") {
     printDiag();
-  } else if (upper == "P" || upper == "PING") {
-    runRfPing(TEST_TOKEN);
-  } else if (upper == "L" || upper == "LAND") {
-    runRfPing(DRISHTI_TOKEN);
-  } else if (upper.startsWith("MSG ")) {
-    sendCustomMessage(raw.substring(4));
-  } else if (upper.startsWith("SEND ")) {
-    sendCustomMessage(raw.substring(5));
-  } else if (upper.startsWith("M ")) {
-    sendCustomMessage(raw.substring(2));
-  } else if (upper == "PINS") {
+  } else if (upper == "@PING" || upper == "P" || upper == "PING") {
+    runPingProbe();
+  } else if (upper == "@PINS" || upper == "PINS") {
     printPinConfig();
-  } else if (upper == "H" || upper == "HELP" || upper == "?") {
-    printHelp();
   } else {
-    Serial.print("[UNKNOWN CMD] ");
-    Serial.println(raw);
-    printHelp();
+    // Literal fallback: any other text line typed directly in a terminal sends as chat!
+    localSeq++;
+    sendChatMessage(String(localSeq), raw);
   }
 }
 
@@ -464,9 +466,8 @@ void setup() {
   digitalWrite(HW_KILL_PIN, HIGH);
 
   Serial.println("===================================================");
-  Serial.println("ISDC-2027 ESP32 + SX1278 LoRa TESTER & MESSENGER");
+  Serial.println("ISDC-2027 ESP32 + SX1278 LoRa MESSENGER READY");
   printPinConfig();
-  printHelp();
   Serial.println("===================================================");
 
   verifyAndInitLoRa();
@@ -478,12 +479,12 @@ void loop() {
   while (Serial.available()) {
     char c = (char)Serial.read();
     if (c == '\n' || c == '\r') {
-      if (rxCmdBuf.length() > 0) {
-        handleCommand(rxCmdBuf);
-        rxCmdBuf = "";
+      if (serialLineBuf.length() > 0) {
+        handleLine(serialLineBuf);
+        serialLineBuf = "";
       }
-    } else if (rxCmdBuf.length() < 220) {
-      rxCmdBuf += c;
+    } else if (serialLineBuf.length() < 230) {
+      serialLineBuf += c;
     }
   }
 
@@ -492,49 +493,7 @@ void loop() {
     int rssi = 0;
     float snr = 0.0f;
     if (sxPollPacket(rx, rssi, snr)) {
-      int p1 = rx.indexOf('|');
-      int p2 = rx.indexOf('|', p1 + 1);
-      if (p1 > 0 && p2 > p1) {
-        String tok = rx.substring(0, p1);
-        String seq = rx.substring(p1 + 1, p2);
-        String body = rx.substring(p2 + 1);
-        String act = body;
-        act.toUpperCase();
-
-        if (tok == MSG_TOKEN) {
-          Serial.print("[CHAT RX #"); Serial.print(seq); Serial.print("] ");
-          Serial.print(body);
-          Serial.print(" | RSSI="); Serial.print(rssi);
-          Serial.print("dBm | SNR="); Serial.println(snr, 2);
-          delay(12);
-          sxSendPacket(String(MSG_ACK_TOKEN) + "|" + seq);
-          return;
-        }
-
-        Serial.print("[RX] "); Serial.print(rx);
-        Serial.print(" | RSSI="); Serial.print(rssi);
-        Serial.print("dBm | SNR="); Serial.println(snr, 2);
-
-        if (tok == TEST_TOKEN && act == "PING") {
-          delay(12);
-          String pong = String(TEST_TOKEN) + "|PONG|" + seq + "|" + String(rssi);
-          if (sxSendPacket(pong)) {
-            Serial.print("[TX PONG] "); Serial.println(pong);
-            startBlueBlink5x();
-          }
-        } else if (tok == DRISHTI_TOKEN && act == "PING") {
-          delay(12);
-          String ack = String(DRISHTI_TOKEN) + "|ACK|" + seq;
-          if (sxSendPacket(ack)) {
-            Serial.print("[TX ACK] "); Serial.println(ack);
-            startBlueBlink5x();
-          }
-        }
-      } else {
-        Serial.print("[RX RAW] "); Serial.print(rx);
-        Serial.print(" | RSSI="); Serial.print(rssi);
-        Serial.print("dBm | SNR="); Serial.println(snr, 2);
-      }
+      processIncomingRadioPacket(rx, rssi, snr);
     }
   }
   delay(5);

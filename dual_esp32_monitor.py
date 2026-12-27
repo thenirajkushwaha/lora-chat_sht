@@ -47,8 +47,8 @@ DRONE_RX_SKETCH_DIR = (
 LOG_DIR = PROJECT_ROOT / "esp32_lora_tester" / "logs"
 
 ROLE_TESTER = "Hardware Tester (Blink+Chat)"
-ROLE_SPOTTER_TX = "Spotter TX (Flight/Bus001)"
-ROLE_DRONE_RX = "Drone RX (Pixhawk/Bus007)"
+ROLE_SPOTTER_TX = "Spotter TX (Flight)"
+ROLE_DRONE_RX = "Drone RX (Pixhawk LAND)"
 NONE_PORT = "<None>"
 
 ROLE_SKETCHES: Dict[str, Path] = {
@@ -81,24 +81,54 @@ class PortDescriptor:
     devnum: Optional[int]
     description: str
     hwid: str = ""
+    manufacturer: str = ""
+    serial_number: str = ""
+    location: str = ""
 
     @property
     def is_esp_uart(self) -> bool:
-        hay = f"{self.description} {self.hwid}".upper()
+        hay = f"{self.description} {self.manufacturer} {self.hwid}".upper()
         return any(
             k in hay
-            for k in ("CP210", "CH340", "CH910", "FTDI", "10C4:EA60", "1A86:", "303A:", "USB SERIAL", "UART")
+            for k in (
+                "CP210",
+                "CH340",
+                "CH341",
+                "CH910",
+                "FTDI",
+                "ESP32",
+                "ESPRESSIF",
+                "10C4:EA60",
+                "1A86:",
+                "303A:",
+                "0403:6001",
+                "USB SERIAL",
+                "USB-SERIAL",
+                "UART",
+            )
         )
 
     @property
+    def vid_pid(self) -> str:
+        m = re.search(r"VID:PID=([0-9A-Fa-f]{4}:[0-9A-Fa-f]{4})", self.hwid or "", re.IGNORECASE)
+        return m.group(1).upper() if m else ""
+
+    @property
     def label(self) -> str:
-        bus = f"Bus {self.busnum:03d}" if self.busnum is not None else "USB"
-        role = ""
-        if self.busnum == 1:
-            role = " [Spotter TX]"
-        elif self.busnum == 7:
-            role = " [Drone RX]"
-        return f"{self.device} ({bus}{role}) - {self.description}".strip()
+        details: List[str] = []
+        desc = (self.description or self.manufacturer or "Serial Device").strip()
+        # Avoid repeating the COM port inside description if Windows already appends "(COMx)"
+        desc_clean = re.sub(rf"\s*\({re.escape(self.device)}\)\s*$", "", desc, flags=re.IGNORECASE).strip()
+        details.append(desc_clean or "Serial Device")
+        if self.vid_pid:
+            details.append(self.vid_pid)
+        if self.busnum is not None:
+            details.append(f"USB Bus {self.busnum}")
+        elif self.location:
+            details.append(f"Loc {self.location}")
+        if self.serial_number:
+            details.append(f"SN:{self.serial_number[:10]}")
+        return f"{self.device} | {' | '.join(details)}"
 
 
 @dataclass
@@ -144,20 +174,57 @@ def _port_sort_key(desc: PortDescriptor) -> Tuple[int, str]:
     return (0 if desc.is_esp_uart else 1, f"{num:04d}_{desc.device}")
 
 
-def discover_esp32_ports() -> List[PortDescriptor]:
+def extract_device_name(selection: str) -> str:
+    """Extract raw OS device path/COM port (e.g. 'COM5' or '/dev/ttyUSB0') from dropdown text."""
+    text = (selection or "").strip()
+    if not text or text == NONE_PORT:
+        return NONE_PORT
+    return text.split("|", 1)[0].strip()
+
+
+def discover_esp32_ports(include_all_ports: bool = False) -> List[PortDescriptor]:
+    """Scan all live OS-connected serial hardware dynamically (zero pre-baked port list)."""
     found: List[PortDescriptor] = []
     seen = set()
     if list_ports is not None:
         for p in list_ports.comports():
-            dev = p.device
+            dev = (p.device or "").strip()
             if not dev:
                 continue
-            # Works on Windows (COM3, COM4...) and Linux (/dev/ttyUSB*, /dev/ttyACM*)
-            if dev.upper().startswith("COM") or "/dev/ttyUSB" in dev or "/dev/ttyACM" in dev:
-                bus, dnum = _sysfs_usb_bus_dev(dev)
-                desc = p.description or p.manufacturer or "USB Serial"
-                found.append(PortDescriptor(dev, bus, dnum, desc, p.hwid or ""))
-                seen.add(dev)
+            hwid = (getattr(p, "hwid", "") or "").strip()
+            # Filter out dummy Linux /dev/ttyS* kernel placeholders unless include_all_ports is set
+            is_real_os_port = hwid.lower() not in ("", "n/a") or dev.upper().startswith("COM") or "/dev/ttyUSB" in dev or "/dev/ttyACM" in dev or "/dev/cu." in dev
+            if not include_all_ports and not is_real_os_port:
+                continue
+            bus, dnum = _sysfs_usb_bus_dev(dev)
+            desc = (getattr(p, "description", "") or getattr(p, "product", "") or getattr(p, "manufacturer", "") or "Serial Port").strip()
+            found.append(
+                PortDescriptor(
+                    device=dev,
+                    busnum=bus,
+                    devnum=dnum,
+                    description=desc,
+                    hwid=hwid,
+                    manufacturer=(getattr(p, "manufacturer", "") or "").strip(),
+                    serial_number=(getattr(p, "serial_number", "") or "").strip(),
+                    location=(getattr(p, "location", "") or "").strip(),
+                )
+            )
+            seen.add(dev)
+
+    # Also check dereferenced /dev/serial/by-id/* links and /dev/ttyUSB*/ttyACM* if pyserial didn't list them
+    for by_id_dir in (Path("/dev/serial/by-id"),):
+        if by_id_dir.exists():
+            for link in sorted(by_id_dir.iterdir()):
+                try:
+                    real_dev = str(link.resolve())
+                except Exception:
+                    continue
+                if real_dev not in seen and Path(real_dev).exists():
+                    bus, dnum = _sysfs_usb_bus_dev(real_dev)
+                    found.append(PortDescriptor(real_dev, bus, dnum, link.name.replace("_", " "), ""))
+                    seen.add(real_dev)
+
     if Path("/dev").exists():
         for pattern in ("ttyUSB*", "ttyACM*"):
             for node in sorted(Path("/dev").glob(pattern)):
@@ -166,6 +233,7 @@ def discover_esp32_ports() -> List[PortDescriptor]:
                     bus, dnum = _sysfs_usb_bus_dev(s)
                     found.append(PortDescriptor(s, bus, dnum, "USB Serial", ""))
                     seen.add(s)
+
     found.sort(key=_port_sort_key)
     return found
 
@@ -176,20 +244,11 @@ def select_port_for_role(
     exclude_port: Optional[str] = None,
     slot_index: int = 0,
 ) -> Optional[str]:
-    """Select an ESP32 port automatically based on the user-selected module role."""
-    candidates = [p for p in ports if p.device != exclude_port]
+    """Select from currently connected ports ONLY based on adapter priority and role."""
+    excl = extract_device_name(exclude_port or "")
+    candidates = [p for p in ports if p.device != excl]
     if not candidates:
         return None
-    if role == ROLE_SPOTTER_TX:
-        for p in candidates:
-            if p.busnum == 1:
-                return p.device
-    elif role == ROLE_DRONE_RX:
-        for p in candidates:
-            if p.busnum == 7:
-                return p.device
-
-    # Prefer genuine ESP32 UART bridges (CP210x/CH340/USB-JTAG) over random virtual COM ports
     esp_cands = [p for p in candidates if p.is_esp_uart] or candidates
     if role == ROLE_DRONE_RX and len(esp_cands) > 1:
         return esp_cands[-1].device
@@ -445,7 +504,7 @@ def format_pinout_banner() -> str:
     lines = ["=== ISDC-2027 ESP32 <-> SX1278 PIN CONFIGURATION ==="]
     for sec, pins, role in PIN_CONFIG_LINES:
         lines.append(f"  {sec:<16}: {pins}  [{role}]")
-    lines.append("  USB Auto-Map    : Linux Bus 001->TX / Bus 007->RX | Win11 COM* auto by role")
+    lines.append("  Device Scan     : Dynamically lists all currently plugged USB/COM serial ports")
     return "\n".join(lines)
 
 
@@ -595,6 +654,7 @@ class DualEsp32MonitorApp:
 
         self.events: "queue.Queue[Tuple[str, str, str]]" = queue.Queue()
         self.autoscroll = tk.BooleanVar(value=True)
+        self.show_all_ports = tk.BooleanVar(value=False)
         self.baud_var = tk.StringVar(value=str(baud))
 
         self.role_a_var = tk.StringVar(value=ROLE_TESTER)
@@ -635,7 +695,7 @@ class DualEsp32MonitorApp:
         ttk.Combobox(bar, textvariable=self.baud_var, values=("115200", "57600", "921600"), width=7, font=("Consolas", 9)).pack(side="left", padx=(2, 8))
 
         btns = [
-            ("Refresh Ports", self.refresh_ports, "#334155"),
+            ("Scan Devices", self.refresh_ports, "#334155"),
             ("Auto Connect", self.auto_connect, "#16a34a"),
             ("Disconnect All", self.disconnect_both, "#dc2626"),
             ("Verify Connected", self.verify_connected, "#2563eb"),
@@ -652,6 +712,11 @@ class DualEsp32MonitorApp:
                 activebackground="#475569", relief="flat", padx=8, pady=4,
                 font=("Segoe UI", 9, "bold"),
             ).pack(side="left", padx=2)
+
+        tk.Checkbutton(
+            bar, text="All OS Ports", variable=self.show_all_ports, command=self.refresh_ports,
+            bg="#172554", fg="#cbd5e1", selectcolor="#0f172a", font=("Segoe UI", 8, "bold"),
+        ).pack(side="right", padx=4)
 
         # Live Link Status Strip
         mbar = tk.Frame(self.root, bg="#0b1120", padx=10, pady=4)
@@ -726,7 +791,7 @@ class DualEsp32MonitorApp:
                 bg="#0f172a", fg="#e2e8f0", selectcolor="#1e293b", font=("Consolas", 8),
             ).pack(side="left", padx=2)
 
-        port_box = ttk.Combobox(sel, textvariable=port_var, width=14, font=("Consolas", 9))
+        port_box = ttk.Combobox(sel, textvariable=port_var, width=26, font=("Consolas", 8), postcommand=self._refresh_dropdown_lists)
         port_box.pack(side="left", padx=4)
         port_box.bind("<<ComboboxSelected>>", lambda _e, m=mode_var: m.set("Manual"))
 
@@ -826,30 +891,46 @@ class DualEsp32MonitorApp:
             t.delete("1.0", "end")
             t.configure(state="disabled")
 
-    def refresh_ports(self) -> None:
-        ports = discover_esp32_ports()
-        choices = [p.device for p in ports] + [NONE_PORT]
+    def _refresh_dropdown_lists(self) -> List[PortDescriptor]:
+        ports = discover_esp32_ports(include_all_ports=bool(self.show_all_ports.get()))
+        choices = [p.label for p in ports] + [NONE_PORT]
         self.pane_a["port_box"]["values"] = choices
         self.pane_b["port_box"]["values"] = choices
+        return ports
+
+    def refresh_ports(self) -> None:
+        ports = self._refresh_dropdown_lists()
+        by_dev = {p.device: p.label for p in ports}
 
         exclude_for_b = None
         if self.mode_a_var.get() == "Auto":
             sel_a = select_port_for_role(ports, self.role_a_var.get(), exclude_port=None, slot_index=0)
-            self.port_a_var.set(sel_a or NONE_PORT)
+            self.port_a_var.set(by_dev[sel_a] if sel_a and sel_a in by_dev else NONE_PORT)
             exclude_for_b = sel_a
-        elif self.port_a_var.get() != NONE_PORT:
-            exclude_for_b = self.port_a_var.get()
+        else:
+            cur_a = extract_device_name(self.port_a_var.get())
+            if cur_a != NONE_PORT and cur_a in by_dev:
+                self.port_a_var.set(by_dev[cur_a])
+                exclude_for_b = cur_a
+            elif cur_a == NONE_PORT:
+                self.port_a_var.set(NONE_PORT)
 
         if self.mode_b_var.get() == "Auto":
             sel_b = select_port_for_role(ports, self.role_b_var.get(), exclude_port=exclude_for_b, slot_index=0)
-            self.port_b_var.set(sel_b or NONE_PORT)
+            self.port_b_var.set(by_dev[sel_b] if sel_b and sel_b in by_dev else NONE_PORT)
+        else:
+            cur_b = extract_device_name(self.port_b_var.get())
+            if cur_b != NONE_PORT and cur_b in by_dev:
+                self.port_b_var.set(by_dev[cur_b])
+            elif cur_b == NONE_PORT:
+                self.port_b_var.set(NONE_PORT)
 
         if not ports:
-            self.summary_var.set("0 ESP32 ports detected (check USB cable or driver)")
+            self.summary_var.set("0 live serial devices found — plug in ESP32 and click Scan Devices")
         elif len(ports) == 1:
-            self.summary_var.set(f"Single-Node Ready: {ports[0].label}")
+            self.summary_var.set(f"Single Live Device: {ports[0].label}")
         else:
-            self.summary_var.set("Detected: " + " | ".join(p.label for p in ports[:3]))
+            self.summary_var.set(f"Detected {len(ports)} Devices: " + " || ".join(p.label for p in ports[:2]))
 
     def _get_baud(self) -> int:
         try:
@@ -860,14 +941,14 @@ class DualEsp32MonitorApp:
     def connect_slot(self, slot: str) -> bool:
         baud = self._get_baud()
         if slot == "A":
-            return self.sa.connect(self.port_a_var.get().strip(), baud)
-        return self.sb.connect(self.port_b_var.get().strip(), baud)
+            return self.sa.connect(extract_device_name(self.port_a_var.get()), baud)
+        return self.sb.connect(extract_device_name(self.port_b_var.get()), baud)
 
     def auto_connect(self) -> None:
         self.refresh_ports()
         baud = self._get_baud()
-        pa = self.port_a_var.get().strip()
-        pb = self.port_b_var.get().strip()
+        pa = extract_device_name(self.port_a_var.get())
+        pb = extract_device_name(self.port_b_var.get())
         if pa and pa != NONE_PORT:
             self.sa.connect(pa, baud)
         if pb and pb != NONE_PORT and pb != pa:
@@ -925,7 +1006,7 @@ class DualEsp32MonitorApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def flash_slot_async(self, slot: str) -> None:
-        port = (self.port_a_var if slot == "A" else self.port_b_var).get().strip()
+        port = extract_device_name((self.port_a_var if slot == "A" else self.port_b_var).get())
         role = (self.role_a_var if slot == "A" else self.role_b_var).get()
         if not port or port == NONE_PORT:
             self.summary_var.set(f"Slot {slot}: select a port first.")
@@ -940,14 +1021,16 @@ class DualEsp32MonitorApp:
 
     def flash_selected_async(self, auto_reconnect: bool = False) -> None:
         targets: List[Tuple[str, str, str]] = []
-        pa, pb = self.port_a_var.get().strip(), self.port_b_var.get().strip()
+        pa = extract_device_name(self.port_a_var.get())
+        pb = extract_device_name(self.port_b_var.get())
         if pa and pa != NONE_PORT:
             targets.append(("A", pa, self.role_a_var.get()))
         if pb and pb != NONE_PORT and pb != pa:
             targets.append(("B", pb, self.role_b_var.get()))
         if not targets:
             self.refresh_ports()
-            pa, pb = self.port_a_var.get().strip(), self.port_b_var.get().strip()
+            pa = extract_device_name(self.port_a_var.get())
+            pb = extract_device_name(self.port_b_var.get())
             if pa and pa != NONE_PORT:
                 targets.append(("A", pa, self.role_a_var.get()))
             if pb and pb != NONE_PORT and pb != pa:
@@ -1088,6 +1171,8 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--verify", action="store_true", help="Run 1-or-2 board LoRa SPI + blink + RF check")
     p.add_argument("--send", help="Send a custom LoRa text message during --verify")
     p.add_argument("--flash", action="store_true", help="Compile & upload firmware for detected ESP32(s)")
+    p.add_argument("--scan", action="store_true", help="List all currently detected serial devices and exit")
+    p.add_argument("--all-ports", action="store_true", help="Include all OS serial nodes without hardware ID filtering")
     p.add_argument("--pins", action="store_true", help="Print exact ESP32 <-> SX1278 GPIO pinout and exit")
     return p.parse_args(argv)
 
@@ -1098,9 +1183,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(format_pinout_banner())
         return 0
 
-    ports = discover_esp32_ports()
-    port_a = args.port_a or select_port_for_role(ports, args.role_a, exclude_port=None, slot_index=0)
-    port_b = args.port_b or select_port_for_role(ports, args.role_b, exclude_port=port_a, slot_index=0)
+    ports = discover_esp32_ports(include_all_ports=args.all_ports)
+    if args.scan:
+        if not ports:
+            print("No live serial devices detected.")
+        else:
+            for p in ports:
+                print(f"  {p.label}")
+        return 0
+
+    port_a = extract_device_name(args.port_a) if args.port_a else select_port_for_role(ports, args.role_a, exclude_port=None, slot_index=0)
+    port_b = extract_device_name(args.port_b) if args.port_b else select_port_for_role(ports, args.role_b, exclude_port=port_a, slot_index=0)
 
     if args.flash:
         targets = []
