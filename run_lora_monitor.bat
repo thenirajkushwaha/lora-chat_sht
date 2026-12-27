@@ -5,7 +5,7 @@ set SCRIPT_DIR=%~dp0
 if not exist "%SCRIPT_DIR%.venv_win\Scripts\python.exe" (
     where py >nul 2>nul && (py -3 -m venv "%SCRIPT_DIR%.venv_win") || (python -m venv "%SCRIPT_DIR%.venv_win")
 )
-"%SCRIPT_DIR%.venv_win\Scripts\python.exe" -c "import serial" >nul 2>nul
+"%SCRIPT_DIR%.venv_win\Scripts\python.exe" -c "import serial, esptool" >nul 2>nul
 if errorlevel 1 (
     "%SCRIPT_DIR%.venv_win\Scripts\python.exe" -m pip install -r "%SCRIPT_DIR%requirements.txt"
 )

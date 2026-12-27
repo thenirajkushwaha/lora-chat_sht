@@ -76,9 +76,12 @@ if [ ! -x "$VENV_PY" ] && [ ! -f "$VENV_PY" ]; then
 fi
 
 if [ "$REINSTALL" = "1" ] || ! "$VENV_PY" -c "import serial" >/dev/null 2>&1; then
-  echo "[SETUP] Installing Python dependencies from requirements.txt ..."
-  "$VENV_PY" -m pip install --upgrade pip >/dev/null 2>&1 || true
-  "$VENV_PY" -m pip install -r "$REQ_FILE"
+  echo "[SETUP] Installing pyserial..."
+  "$VENV_PY" -m pip install --prefer-binary "pyserial>=3.5"
+fi
+if [ "$REINSTALL" = "1" ] || ( ! "$VENV_PY" -c "import esptool" >/dev/null 2>&1 && ! command -v arduino-cli >/dev/null 2>&1 ); then
+  echo "[SETUP] Installing esptool wheel for standalone ESP32 flashing..."
+  "$VENV_PY" -m pip install --only-binary :all: "esptool>=4.7" >/dev/null 2>&1 || true
 fi
 
 if ! command -v arduino-cli >/dev/null 2>&1; then
